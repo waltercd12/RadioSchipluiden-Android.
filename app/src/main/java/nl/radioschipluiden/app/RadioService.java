@@ -27,18 +27,24 @@ public class RadioService extends MediaBrowserService {
  String candidateTitle=first(pick(candidate,"title","song","streamtitle","StreamTitle","songtitle","song_title","current_song"),songCandidate==null?"":pick(songCandidate,"title","text"));
  if(!candidateTitle.isEmpty()){j=candidate;break;}}catch(Exception ignored){}
  }
- if(j==null)throw new java.io.IOException("No valid metadata source");
+ if(j==null)j=streamMetadata();
  org.json.JSONObject np=j.optJSONObject("now_playing");
  org.json.JSONObject song=np==null?j.optJSONObject("song"):np.optJSONObject("song");if(song==null)song=new org.json.JSONObject();
  String title=first(pick(j,"title","song","streamtitle","StreamTitle","songtitle","song_title","current_song"),pick(song,"title","text"));
  String artist=first(pick(j,"artist","song_artist"),pick(song,"artist"));
  if(artist.isEmpty()&&title.contains(" - ")){String[] parts=title.split(" - ",2);artist=parts[0];title=parts[1];}
  String album=first(pick(j,"album","album_title"),pick(song,"album"));
- String cover=first(pick(j,"artwork","cover","albumart","album_art","artwork_url","cover_url","image"),pick(song,"art","artwork","cover"));
+ String cover=first(pick(j,"artwork","cover","albumart","album_art","artwork_url","cover_url","image","art","albumArt","albumArtUrl","image_url","artworkUrl","coverUrl"),pick(song,"art","artwork","cover"));
+ if(cover.isEmpty()&&!artist.isEmpty()&&!title.isEmpty()){try{org.json.JSONObject lookup=readMetadata("https://itunes.apple.com/search?entity=song&limit=5&term="+java.net.URLEncoder.encode(artist+" "+title,"UTF-8"));org.json.JSONArray results=lookup.optJSONArray("results");if(results!=null)for(int i=0;i<results.length();i++){org.json.JSONObject r=results.optJSONObject(i);if(r!=null&&normalize(r.optString("artistName")).equals(normalize(artist))&&normalize(r.optString("trackName")).equals(normalize(title))){cover=r.optString("artworkUrl100").replace("100x100bb","512x512bb");if(album.isEmpty())album=r.optString("collectionName");break;}}}catch(Exception ignored){}}
  if(!title.isEmpty()){
  final String t=title,a=artist,al=album;
+ metadataHandler.post(()->{if(metadataClosed)return;currentTitle=t;currentArtist=a;currentAlbum=al;currentCover=fallbackCover();publishMetadata();});
  final android.graphics.Bitmap art=loadCover(cover);
- metadataHandler.post(()->{if(metadataClosed)return;currentTitle=t;currentArtist=a;currentAlbum=al;currentCover=art;
+ metadataHandler.post(()->{if(metadataClosed||!t.equals(currentTitle)||!a.equals(currentArtist))return;currentCover=art;publishMetadata();});}
+ }catch(Exception e){android.util.Log.w("RadioMetadata","Metadata unavailable",e);}
+ finally{metadataHandler.post(()->{if(!metadataClosed)metadataHandler.postDelayed(this,10000);});}
+ });}};
+ private void publishMetadata(){String t=currentTitle,a=currentArtist,al=currentAlbum;android.graphics.Bitmap art=currentCover;
  MediaMetadata.Builder b=new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_MEDIA_ID,"live").putString(MediaMetadata.METADATA_KEY_TITLE,t).putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE,t).putString(MediaMetadata.METADATA_KEY_ARTIST,a).putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE,a).putString(MediaMetadata.METADATA_KEY_ALBUM,al);
  if(art!=null){b.putBitmap(MediaMetadata.METADATA_KEY_ART,art).putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART,art).putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON,art);}
  session.setMetadata(b.build());
@@ -46,10 +52,16 @@ public class RadioService extends MediaBrowserService {
  state(session.getController().getPlaybackState()==null?PlaybackState.STATE_STOPPED:session.getController().getPlaybackState().getState());
  notifyChildrenChanged("stations");
  if(player!=null)notification();
- });}
- }catch(Exception e){android.util.Log.w("RadioMetadata","Metadata unavailable",e);}
- finally{metadataHandler.post(()->{if(!metadataClosed)metadataHandler.postDelayed(this,10000);});}
- });}};
+ }
+ private static String normalize(String s){return s.toLowerCase(java.util.Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]","");}
+ private static org.json.JSONObject streamMetadata()throws Exception{
+ String root="https://c40.radioboss.fm:8298";
+ try{org.json.JSONObject x=readMetadata(root+"/status-json.xsl");org.json.JSONObject stats=x.optJSONObject("icestats");Object src=stats==null?null:stats.opt("source");if(src instanceof org.json.JSONArray)src=((org.json.JSONArray)src).opt(0);if(src instanceof org.json.JSONObject){org.json.JSONObject y=(org.json.JSONObject)src;String t=pick(y,"title","yp_currently_playing");if(!t.isEmpty())return new org.json.JSONObject().put("title",t);}}catch(Exception ignored){}
+ try{org.json.JSONObject x=readMetadata(root+"/stats?sid=1&json=1");String t=pick(x,"songtitle","title");if(!t.isEmpty())return new org.json.JSONObject().put("title",t);}catch(Exception ignored){}
+ try{String raw=new String(read(root+"/7.html",65536),java.nio.charset.StandardCharsets.UTF_8);String[] p=android.text.Html.fromHtml(raw,0).toString().trim().split(",",7);if(p.length==7&&!p[6].trim().isEmpty())return new org.json.JSONObject().put("title",p[6].trim());}catch(Exception ignored){}
+ java.net.HttpURLConnection c=(java.net.HttpURLConnection)new java.net.URL(root+"/stream").openConnection();c.setRequestProperty("Icy-MetaData","1");c.setConnectTimeout(5000);c.setReadTimeout(5000);
+ try(java.io.InputStream in=c.getInputStream()){int interval=Integer.parseInt(c.getHeaderField("icy-metaint"));if(interval<1||interval>262144)throw new java.io.IOException("Invalid ICY interval");byte[] buf=new byte[8192];for(int attempt=0;attempt<3;attempt++){int remaining=interval;while(remaining>0){int n=in.read(buf,0,Math.min(remaining,buf.length));if(n<0)throw new java.io.EOFException();remaining-=n;}int len=in.read();if(len<0)throw new java.io.EOFException();byte[] meta=new byte[len*16];new java.io.DataInputStream(in).readFully(meta);String m=new String(meta,java.nio.charset.StandardCharsets.UTF_8);java.util.regex.Matcher match=java.util.regex.Pattern.compile("StreamTitle='(.*?)';").matcher(m);if(match.find()&&!match.group(1).trim().isEmpty())return new org.json.JSONObject().put("title",match.group(1).trim());}}finally{c.disconnect();}
+ throw new java.io.IOException("No stream metadata");}
  private static String pick(org.json.JSONObject j,String... keys){for(String k:keys){Object v=j.opt(k);if(v instanceof String&&!((String)v).trim().isEmpty())return ((String)v).trim();}return "";}
  private static String first(String... values){for(String v:values)if(v!=null&&!v.isEmpty())return v;return "";}
  private static byte[] read(String url,int limit)throws Exception{
@@ -66,7 +78,7 @@ public class RadioService extends MediaBrowserService {
  @Override public void onCreate(){super.onCreate(); audio=(AudioManager)getSystemService(AUDIO_SERVICE);
  session=new MediaSession(this,"RadioSchipluiden"); session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS|MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
  session.setCallback(new MediaSession.Callback(){public void onPlay(){playRadio();} public void onPlayFromMediaId(String id,Bundle e){playRadio();} public void onPlayFromSearch(String q,Bundle e){playRadio();} public void onPause(){stopRadio();} public void onStop(){stopRadio();}});
- session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,"Radio Schipluiden").putString(MediaMetadata.METADATA_KEY_ARTIST,"Live radio").build());
+ currentCover=fallbackCover();publishMetadata();
  setSessionToken(session.getSessionToken()); session.setActive(true); state(PlaybackState.STATE_STOPPED); metadataHandler.post(metadataTick);
  if(Build.VERSION.SDK_INT>=26)((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(new NotificationChannel("radio","Radio Schipluiden",NotificationManager.IMPORTANCE_LOW));
  }
