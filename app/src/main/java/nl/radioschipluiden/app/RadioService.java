@@ -38,9 +38,9 @@ public class RadioService extends MediaBrowserService {
  if(cover.isEmpty()&&!artist.isEmpty()&&!title.isEmpty()){try{org.json.JSONObject lookup=readMetadata("https://itunes.apple.com/search?entity=song&limit=5&term="+java.net.URLEncoder.encode(artist+" "+title,"UTF-8"));org.json.JSONArray results=lookup.optJSONArray("results");if(results!=null)for(int i=0;i<results.length();i++){org.json.JSONObject r=results.optJSONObject(i);if(r!=null&&normalize(r.optString("artistName")).equals(normalize(artist))&&normalize(r.optString("trackName")).equals(normalize(title))){cover=r.optString("artworkUrl100").replace("100x100bb","512x512bb");if(album.isEmpty())album=r.optString("collectionName");break;}}}catch(Exception ignored){}}
  if(!title.isEmpty()){
  final String t=title,a=artist,al=album;
- metadataHandler.post(()->{if(metadataClosed)return;currentTitle=t;currentArtist=a;currentAlbum=al;currentCover=fallbackCover();publishMetadata();});
+ metadataHandler.post(()->{if(metadataClosed)return;if(t.equals(currentTitle)&&a.equals(currentArtist)&&al.equals(currentAlbum))return;currentTitle=t;currentArtist=a;currentAlbum=al;currentCover=fallbackCover();publishMetadata();});
  final android.graphics.Bitmap art=loadCover(cover);
- metadataHandler.post(()->{if(metadataClosed||!t.equals(currentTitle)||!a.equals(currentArtist))return;currentCover=art;publishMetadata();});}
+ metadataHandler.post(()->{if(metadataClosed||!t.equals(currentTitle)||!a.equals(currentArtist))return;if(currentCover==art)return;currentCover=art;publishMetadata();});}
  }catch(Exception e){android.util.Log.w("RadioMetadata","Metadata unavailable",e);}
  finally{metadataHandler.post(()->{if(!metadataClosed)metadataHandler.postDelayed(this,10000);});}
  });}};
@@ -71,9 +71,30 @@ public class RadioService extends MediaBrowserService {
  Object o=new org.json.JSONTokener(new String(read(url,262144),java.nio.charset.StandardCharsets.UTF_8)).nextValue();
  if(o instanceof org.json.JSONArray)o=((org.json.JSONArray)o).opt(0);if(!(o instanceof org.json.JSONObject))throw new java.io.IOException("Invalid JSON");
  org.json.JSONObject j=(org.json.JSONObject)o;Object data=j.opt("data");if(data instanceof org.json.JSONArray)data=((org.json.JSONArray)data).opt(0);return data instanceof org.json.JSONObject?(org.json.JSONObject)data:j;}
- private android.graphics.Bitmap fallbackCover(){android.graphics.Bitmap b=android.graphics.Bitmap.createBitmap(256,256,android.graphics.Bitmap.Config.ARGB_8888);android.graphics.Canvas c=new android.graphics.Canvas(b);c.drawColor(0xff183c2b);android.graphics.drawable.Drawable d=getDrawable(R.drawable.app_icon);if(d!=null){d.setBounds(0,0,256,256);d.draw(c);}return b;}
+ private android.graphics.Bitmap defaultCover; private synchronized android.graphics.Bitmap fallbackCover(){if(defaultCover!=null)return defaultCover;android.graphics.Bitmap b=android.graphics.Bitmap.createBitmap(256,256,android.graphics.Bitmap.Config.ARGB_8888);android.graphics.Canvas c=new android.graphics.Canvas(b);c.drawColor(0xff183c2b);android.graphics.drawable.Drawable d=getDrawable(R.drawable.app_icon);if(d!=null){d.setBounds(0,0,256,256);d.draw(c);}defaultCover=b;return b;}
  private android.graphics.Bitmap loadCover(String url){if(url.equals(cachedCoverUrl)&&cachedCover!=null)return cachedCover;try{if(url.startsWith("/"))url="https://radioschipluiden.nl"+url;if(!url.startsWith("https://"))return fallbackCover();byte[] raw=read(url,4194304);android.graphics.BitmapFactory.Options o=new android.graphics.BitmapFactory.Options();o.inJustDecodeBounds=true;android.graphics.BitmapFactory.decodeByteArray(raw,0,raw.length,o);if(o.outWidth<=0||o.outHeight<=0)return fallbackCover();o.inSampleSize=Math.max(1,(Math.max(o.outWidth,o.outHeight)+511)/512);o.inJustDecodeBounds=false;android.graphics.Bitmap b=android.graphics.BitmapFactory.decodeByteArray(raw,0,raw.length,o);if(b==null)return fallbackCover();cachedCoverUrl=url;cachedCover=b;return b;}catch(Exception e){return fallbackCover();}}
  private MediaSession session; private MediaPlayer player; private AudioManager audio; private int generation;
+ private boolean wanted=false; private int retryCount=0; private long lastProgress=0; private int lastPosition=-1;
+ private final Handler playbackHandler=new Handler(Looper.getMainLooper());
+ private final Runnable reconnect=()->{if(wanted)connectStream();};
+ private final Runnable watchdog=new Runnable(){public void run(){if(!wanted)return;
+ if(player!=null){try{int pos=player.getCurrentPosition();if(pos!=lastPosition){lastPosition=pos;lastProgress=SystemClock.elapsedRealtime();}}catch(Exception ignored){}
+ if(SystemClock.elapsedRealtime()-lastProgress>45000){scheduleReconnect();return;}}
+ playbackHandler.postDelayed(this,5000);
+ }};
+ private void releasePlayer(){generation++;if(player!=null){player.release();player=null;}}
+ private void scheduleReconnect(){if(!wanted)return;releasePlayer();playbackHandler.removeCallbacks(watchdog);playbackHandler.removeCallbacks(reconnect);state(PlaybackState.STATE_BUFFERING);long delay=Math.min(30000L,2000L*(1L<<Math.min(retryCount++,4)));playbackHandler.postDelayed(reconnect,delay);}
+ private void connectStream(){if(!wanted)return;releasePlayer();final int g=++generation;try{
+ player=new MediaPlayer();player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);
+ player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());
+ player.setDataSource("https://c40.radioboss.fm:8298/stream");
+ player.setOnPreparedListener(p->{if(g==generation&&wanted){p.start();lastProgress=SystemClock.elapsedRealtime();state(PlaybackState.STATE_PLAYING);}});
+ player.setOnErrorListener((p,w,e)->{if(g==generation)scheduleReconnect();return true;});
+ player.setOnCompletionListener(p->{if(g==generation)scheduleReconnect();});
+ lastProgress=SystemClock.elapsedRealtime();lastPosition=-1;state(PlaybackState.STATE_BUFFERING);player.prepareAsync();
+ playbackHandler.removeCallbacks(watchdog);playbackHandler.postDelayed(watchdog,5000);
+ }catch(Exception e){scheduleReconnect();}}
+
  private final AudioManager.OnAudioFocusChangeListener focus = change -> { if(change<0) stopRadio(); };
  @Override public void onCreate(){super.onCreate(); audio=(AudioManager)getSystemService(AUDIO_SERVICE);
  session=new MediaSession(this,"RadioSchipluiden"); session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS|MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
@@ -87,7 +108,7 @@ public class RadioService extends MediaBrowserService {
  private void state(int s){session.setPlaybackState(new PlaybackState.Builder().setActions(PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_STOP|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_PLAY_FROM_MEDIA_ID|PlaybackState.ACTION_PLAY_FROM_SEARCH).setActiveQueueItemId(1L).setState(s,PlaybackState.PLAYBACK_POSITION_UNKNOWN,s==PlaybackState.STATE_PLAYING?1:0).build());}
  private void notification(){Notification.Builder b=Build.VERSION.SDK_INT>=26?new Notification.Builder(this,"radio"):new Notification.Builder(this);Intent i=new Intent(this,RadioService.class).setAction("STOP");PendingIntent pi=PendingIntent.getService(this,1,i,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);b.setSmallIcon(R.drawable.radio).setContentTitle(currentTitle).setContentText(currentArtist).setLargeIcon(currentCover).setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())).addAction(android.R.drawable.ic_media_pause,"Stop",pi).setOngoing(true);startForeground(298,b.build());}
  @Override public int onStartCommand(Intent i,int flags,int id){if(i!=null&&"STOP".equals(i.getAction()))stopRadio();return START_NOT_STICKY;}
- private void playRadio(){stopRadio();try{notification(); if(audio.requestAudioFocus(focus,AudioManager.STREAM_MUSIC,AudioManager.AUDIOFOCUS_GAIN)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED){stopRadio();return;} final int g=++generation;player=new MediaPlayer();player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());player.setDataSource("https://c40.radioboss.fm:8298/stream");player.setOnPreparedListener(p->{if(g==generation){p.start();state(PlaybackState.STATE_PLAYING);}});player.setOnErrorListener((p,w,e)->{stopRadio();state(PlaybackState.STATE_ERROR);return true;});state(PlaybackState.STATE_BUFFERING);player.prepareAsync();}catch(Exception e){stopRadio();state(PlaybackState.STATE_ERROR);}}
- private void stopRadio(){generation++;if(player!=null){player.release();player=null;}if(audio!=null)audio.abandonAudioFocus(focus);if(session!=null)state(PlaybackState.STATE_STOPPED);stopForeground(true);}
+ private void playRadio(){if(wanted)return;try{notification();if(audio.requestAudioFocus(focus,AudioManager.STREAM_MUSIC,AudioManager.AUDIOFOCUS_GAIN)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED){stopRadio();return;}wanted=true;retryCount=0;connectStream();}catch(Exception e){stopRadio();state(PlaybackState.STATE_ERROR);}}
+ private void stopRadio(){wanted=false;playbackHandler.removeCallbacksAndMessages(null);releasePlayer();if(audio!=null)audio.abandonAudioFocus(focus);if(session!=null)state(PlaybackState.STATE_STOPPED);stopForeground(true);}
  @Override public void onDestroy(){metadataClosed=true;metadataHandler.removeCallbacksAndMessages(null);metadataIo.shutdownNow();stopRadio();session.release();super.onDestroy();}
 }
