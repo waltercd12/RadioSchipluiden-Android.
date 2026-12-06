@@ -51,7 +51,7 @@ public class RadioService extends MediaBrowserService {
  session.setQueue(java.util.Collections.singletonList(new MediaSession.QueueItem(new MediaDescription.Builder().setMediaId("live").setTitle(t).setSubtitle(a).setDescription(al).setIconBitmap(art).build(),1L)));
  state(session.getController().getPlaybackState()==null?PlaybackState.STATE_STOPPED:session.getController().getPlaybackState().getState());
  notifyChildrenChanged("stations");
- if(player!=null)notification();
+ if(wanted)notification();
  }
  private static String normalize(String s){return s.toLowerCase(java.util.Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]","");}
  private static org.json.JSONObject streamMetadata()throws Exception{
@@ -88,14 +88,14 @@ public class RadioService extends MediaBrowserService {
  player=new MediaPlayer();player.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK);
  player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());
  player.setDataSource("https://c40.radioboss.fm:8298/stream");
- player.setOnPreparedListener(p->{if(g==generation&&wanted){p.start();lastProgress=SystemClock.elapsedRealtime();state(PlaybackState.STATE_PLAYING);}});
+ player.setOnPreparedListener(p->{if(g==generation&&wanted){p.start();retryCount=0;lastProgress=SystemClock.elapsedRealtime();state(PlaybackState.STATE_PLAYING);}});
  player.setOnErrorListener((p,w,e)->{if(g==generation)scheduleReconnect();return true;});
  player.setOnCompletionListener(p->{if(g==generation)scheduleReconnect();});
  lastProgress=SystemClock.elapsedRealtime();lastPosition=-1;state(PlaybackState.STATE_BUFFERING);player.prepareAsync();
  playbackHandler.removeCallbacks(watchdog);playbackHandler.postDelayed(watchdog,5000);
  }catch(Exception e){scheduleReconnect();}}
 
- private final AudioManager.OnAudioFocusChangeListener focus = change -> { if(change<0) stopRadio(); };
+ private final AudioManager.OnAudioFocusChangeListener focus = change -> { if(change==AudioManager.AUDIOFOCUS_LOSS) stopRadio(); else if(change==AudioManager.AUDIOFOCUS_LOSS_TRANSIENT){if(player!=null&&player.isPlaying())player.pause();} else if(change==AudioManager.AUDIOFOCUS_GAIN&&wanted&&player!=null){try{player.start();}catch(Exception ignored){}} };
  @Override public void onCreate(){super.onCreate(); audio=(AudioManager)getSystemService(AUDIO_SERVICE);
  session=new MediaSession(this,"RadioSchipluiden"); session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS|MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
  session.setCallback(new MediaSession.Callback(){public void onPlay(){playRadio();} public void onPlayFromMediaId(String id,Bundle e){playRadio();} public void onPlayFromSearch(String q,Bundle e){playRadio();} public void onPause(){stopRadio();} public void onStop(){stopRadio();}});
