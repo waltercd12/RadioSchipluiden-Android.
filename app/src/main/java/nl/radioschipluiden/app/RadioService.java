@@ -13,6 +13,10 @@ public class RadioService extends MediaBrowserService {
  private boolean metadataClosed=false;
  private String currentTitle="Radio Schipluiden",currentArtist="Live radio",currentAlbum="";
  private android.graphics.Bitmap currentCover;
+ private android.graphics.Bitmap defaultCover;
+ private String coverTrack="";
+ private android.graphics.Bitmap resolvedCover;
+ private long lastCoverAttempt=0;
  private final Runnable metadataTick=new Runnable(){public void run(){
  if(metadataClosed)return;
  final int g=generation;
@@ -31,12 +35,22 @@ public class RadioService extends MediaBrowserService {
  else if(!artist.isEmpty()&&title.startsWith(artist+" - "))title=title.substring(artist.length()+3).trim();
  if(!title.isEmpty()&&!normalize(title).matches("radioschipluiden|liveradio|unknown|onbekend|na|null")){
  final String t=title,a=artist;
- metadataHandler.post(()->{if(metadataClosed)return;if(t.equals(currentTitle)&&a.equals(currentArtist))return;currentTitle=t;currentArtist=a;currentAlbum="";publishMetadata();});
+ final String al=pick(j,"currenttrack_album","album","album_title");
+ metadataHandler.post(()->{if(metadataClosed)return;if(t.equals(currentTitle)&&a.equals(currentArtist))return;currentTitle=t;currentArtist=a;currentAlbum=al;currentCover=fallbackCover();publishMetadata();});
+ String key=normalize(a)+"|"+normalize(t);
+ if(!key.equals(coverTrack)){coverTrack=key;resolvedCover=null;lastCoverAttempt=0;}
+ long now=SystemClock.elapsedRealtime();
+ if(resolvedCover==null&&(lastCoverAttempt==0||now-lastCoverAttempt>=30000)){
+ lastCoverAttempt=now;
+ resolvedCover=findCover(j,a,t);
+ }
+ final android.graphics.Bitmap art=resolvedCover;
+ if(art!=null)metadataHandler.post(()->{if(metadataClosed||!t.equals(currentTitle)||!a.equals(currentArtist)||currentCover==art)return;currentCover=art;publishMetadata();});
  }
  }catch(Exception e){android.util.Log.w("RadioMetadata","Metadata unavailable",e);}
  finally{metadataHandler.post(()->{if(!metadataClosed)metadataHandler.postDelayed(this,10000);});}
  });}};
- private void publishMetadata(){String t=currentTitle,a=currentArtist,al=currentAlbum;android.graphics.Bitmap art=null;
+ private void publishMetadata(){String t=currentTitle,a=currentArtist,al=currentAlbum;android.graphics.Bitmap art=currentCover;
  MediaMetadata.Builder b=new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_MEDIA_ID,"live").putString(MediaMetadata.METADATA_KEY_TITLE,t).putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE,t).putString(MediaMetadata.METADATA_KEY_ARTIST,a).putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE,a).putString(MediaMetadata.METADATA_KEY_ALBUM,al);
  if(art!=null){b.putBitmap(MediaMetadata.METADATA_KEY_ART,art).putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART,art).putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON,art);}
  session.setMetadata(b.build());
@@ -63,6 +77,48 @@ public class RadioService extends MediaBrowserService {
  Object o=new org.json.JSONTokener(new String(read(url,262144),java.nio.charset.StandardCharsets.UTF_8)).nextValue();
  if(o instanceof org.json.JSONArray)o=((org.json.JSONArray)o).opt(0);if(!(o instanceof org.json.JSONObject))throw new java.io.IOException("Invalid JSON");
  org.json.JSONObject j=(org.json.JSONObject)o;Object data=j.opt("data");if(data instanceof org.json.JSONArray)data=((org.json.JSONArray)data).opt(0);return data instanceof org.json.JSONObject?(org.json.JSONObject)data:j;}
+ private synchronized android.graphics.Bitmap fallbackCover(){
+ if(defaultCover!=null)return defaultCover;
+ android.graphics.Bitmap b=android.graphics.Bitmap.createBitmap(384,384,android.graphics.Bitmap.Config.ARGB_8888);
+ android.graphics.Canvas c=new android.graphics.Canvas(b);c.drawColor(0xff183c2b);
+ android.graphics.drawable.Drawable d=getDrawable(R.drawable.original_banner);
+ if(d!=null){int w=Math.max(1,d.getIntrinsicWidth()),h=Math.max(1,d.getIntrinsicHeight());float scale=Math.min(384f/w,384f/h);int dw=Math.round(w*scale),dh=Math.round(h*scale);d.setBounds((384-dw)/2,(384-dh)/2,(384+dw)/2,(384+dh)/2);d.draw(c);}
+ defaultCover=b;return b;}
+ private static android.graphics.Bitmap downloadCover(String url){
+ try{
+ if(url.startsWith("//"))url="https:"+url;
+ if(!url.startsWith("https://"))return null;
+ byte[] raw=read(url,4194304);
+ android.graphics.BitmapFactory.Options o=new android.graphics.BitmapFactory.Options();o.inJustDecodeBounds=true;android.graphics.BitmapFactory.decodeByteArray(raw,0,raw.length,o);
+ if(o.outWidth<48||o.outHeight<48)return null;
+ o.inSampleSize=Math.max(1,(Math.max(o.outWidth,o.outHeight)+511)/512);o.inJustDecodeBounds=false;
+ android.graphics.Bitmap b=android.graphics.BitmapFactory.decodeByteArray(raw,0,raw.length,o);
+ if(b==null)return null;
+ int min=255,max=0;
+ for(int y=0;y<8;y++)for(int x=0;x<8;x++){int p=b.getPixel(x*(b.getWidth()-1)/7,y*(b.getHeight()-1)/7);int v=(android.graphics.Color.red(p)+android.graphics.Color.green(p)+android.graphics.Color.blue(p))/3;min=Math.min(min,v);max=Math.max(max,v);}
+ if(max-min<12)return null;
+ return b;
+ }catch(Exception e){return null;}}
+ private static android.graphics.Bitmap findCover(org.json.JSONObject j,String artist,String title){
+ String provided=pick(j,"currenttrack_artwork","artwork","cover","albumart","album_art","artwork_url","cover_url","image","art","albumArtUrl","image_url","artworkUrl","coverUrl");
+ if(!provided.isEmpty()){
+ if(provided.startsWith("/")&&!provided.startsWith("//"))provided="https://c40.radioboss.fm"+provided;
+ android.graphics.Bitmap b=downloadCover(provided);if(b!=null)return b;}
+ android.graphics.Bitmap cloud=downloadCover("https://c40.radioboss.fm/w/artwork/298.jpg?ts="+System.currentTimeMillis());
+ // Search the exact track as well: RadioBOSS can return its default station artwork.
+ if(!artist.isEmpty()&&!title.isEmpty())try{
+ String term=java.net.URLEncoder.encode(artist+" "+title,"UTF-8");
+ org.json.JSONObject lookup=readMetadata("https://itunes.apple.com/search?country=NL&media=music&entity=song&limit=15&term="+term);
+ org.json.JSONArray results=lookup.optJSONArray("results");
+ if(results!=null)for(int i=0;i<results.length();i++){
+ org.json.JSONObject r=results.optJSONObject(i);
+ if(r!=null&&normalize(r.optString("artistName")).equals(normalize(artist))&&normalize(r.optString("trackName")).equals(normalize(title))){
+ String url=r.optString("artworkUrl100").replace("100x100bb","400x400bb");if(url.startsWith("http://"))url="https://"+url.substring(7);
+ android.graphics.Bitmap b=downloadCover(url);if(b!=null)return b;
+ }}
+ }catch(Exception ignored){}
+ return cloud;
+ }
  private MediaSession session; private MediaPlayer player; private AudioManager audio; private int generation;
  private boolean wanted=false; private int retryCount=0; private long lastProgress=0; private int lastPosition=-1;
  private final Handler playbackHandler=new Handler(Looper.getMainLooper());
@@ -89,7 +145,7 @@ public class RadioService extends MediaBrowserService {
  @Override public void onCreate(){super.onCreate(); audio=(AudioManager)getSystemService(AUDIO_SERVICE);
  session=new MediaSession(this,"RadioSchipluiden"); session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS|MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
  session.setCallback(new MediaSession.Callback(){public void onPlay(){playRadio();} public void onPlayFromMediaId(String id,Bundle e){playRadio();} public void onPlayFromSearch(String q,Bundle e){playRadio();} public void onPause(){stopRadio();} public void onStop(){stopRadio();}});
- currentCover=null;publishMetadata();
+ currentCover=fallbackCover();publishMetadata();
  setSessionToken(session.getSessionToken()); session.setActive(true); state(PlaybackState.STATE_STOPPED); metadataHandler.post(metadataTick);
  if(Build.VERSION.SDK_INT>=26)((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(new NotificationChannel("radio","Radio Schipluiden",NotificationManager.IMPORTANCE_LOW));
  }
